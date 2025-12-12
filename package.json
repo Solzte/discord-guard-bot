@@ -1,0 +1,30 @@
+{
+  "name": "discord-guard",
+  "version": "1.0.0",
+  "description": "Discord sunucu güvenlik botu",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.14.1",
+    "dotenv": "^16.3.1"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT",
+  "author": "solzte",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/solzte/discord-guard-bot"
+  },
+  "keywords": [
+    "discord",
+    "bot",
+    "guard",
+    "security",
+    "moderation"
+  ]
+}
