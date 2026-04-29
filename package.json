@@ -1,30 +1,37 @@
 {
-  "name": "discord-guard",
-  "version": "1.0.0",
-  "description": "Discord sunucu güvenlik botu",
+  "name": "discord-guard-bot",
+  "version": "2.0.0",
+  "description": "High-performance Discord security bot with cache-first MariaDB persistence and zero-latency raid protection.",
+  "type": "module",
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
-    "dev": "node --watch src/index.js"
+    "dev": "node --watch src/index.js",
+    "deploy": "node src/scripts/deployCommands.js",
+    "db:init": "node src/scripts/initDatabase.js"
   },
   "dependencies": {
-    "discord.js": "^14.14.1",
-    "dotenv": "^16.3.1"
+    "discord.js": "^14.18.0",
+    "dotenv": "^16.4.5",
+    "mariadb": "^3.4.0"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   },
   "license": "MIT",
   "author": "solzte",
   "repository": {
     "type": "git",
-    "url": "https://github.com/solzte/discord-guard-bot"
+    "url": "https://github.com/Solzte/discord-guard-bot"
   },
   "keywords": [
     "discord",
-    "bot",
+    "discord.js",
     "guard",
+    "anti-nuke",
     "security",
-    "moderation"
+    "moderation",
+    "mariadb",
+    "raid-protection"
   ]
 }
