@@ -15,26 +15,50 @@ const log = rootLogger.child('boot');
  *  4. Start the cache sweepers.
  *  5. Login to the gateway.
  *
- * Any unrecoverable error during boot is fatal and exits the process so the
- * process manager (pm2 / systemd / docker) restarts the bot cleanly.
+ * Process safety:
+ *   - `unhandledRejection`: logged with a counter; above threshold triggers graceful shutdown.
+ *   - `uncaughtException`: treated as corrupt state → graceful shutdown + exit(1) (pm2/docker restart).
+ *   - SIGINT / SIGTERM: graceful shutdown.
  */
 async function main() {
   const client = new GuardClient();
 
-  process.on('unhandledRejection', (err) => log.error('unhandledRejection', err));
-  process.on('uncaughtException', (err) => log.error('uncaughtException', err));
+  let unhandledRejections = 0;
+  const REJECTION_THRESHOLD = 25;
 
   let shuttingDown = false;
-  const shutdown = async (signal) => {
+  /** @param {string} signal @param {number} [code] */
+  const shutdown = async (signal, code = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    log.warn(`Received ${signal}, shutting down…`);
+    log.warn(`Received ${signal}, shutting down...`);
+    const timeout = setTimeout(() => {
+      log.error('Graceful shutdown timed out (10s); forcing exit');
+      process.exit(code || 1);
+    }, 10_000);
+    timeout.unref?.();
     try {
       await client.shutdown();
+    } catch (err) {
+      log.error('Shutdown error', err);
     } finally {
-      process.exit(0);
+      clearTimeout(timeout);
+      process.exit(code);
     }
   };
+
+  process.on('unhandledRejection', (err) => {
+    unhandledRejections += 1;
+    log.error(`unhandledRejection #${unhandledRejections}`, err);
+    if (unhandledRejections >= REJECTION_THRESHOLD) {
+      log.fatal(`Too many unhandled rejections (${unhandledRejections}); shutting down`);
+      shutdown('rejection-threshold', 1);
+    }
+  });
+  process.on('uncaughtException', (err) => {
+    log.fatal('uncaughtException — process state may be corrupted', err);
+    shutdown('uncaughtException', 1);
+  });
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
@@ -47,6 +71,7 @@ async function main() {
     await client.login(config.discord.token);
   } catch (err) {
     log.fatal('Boot sequence failed', err);
+    await client.shutdown().catch(() => null);
     process.exit(1);
   }
 }

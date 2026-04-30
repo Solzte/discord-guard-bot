@@ -1,23 +1,27 @@
 // src/structures/GuardClient.js
-import { Client, Collection, GatewayIntentBits, Partials } from 'discord.js';
+import { Client, Collection, GatewayIntentBits, Options, Partials } from 'discord.js';
 import { config } from '../config.js';
 import { Database } from './Database.js';
 import { rootLogger } from '../utils/Logger.js';
+import { LogQueue } from '../utils/LogQueue.js';
+import { sweepAuditCache } from '../utils/AuditCache.js';
+import { sweepSanctionTracker } from '../utils/SanctionTracker.js';
 
 /**
  * @typedef {import('./Database.js').GuildSettings} GuildSettings
- * @typedef {import('./Database.js').WhitelistEntry} WhitelistEntry
  */
 
 /**
  * GuardClient extends discord.js Client with:
- *  - In-memory caches (settings, whitelist, deleted-resource snapshot, action ledger)
- *  - Database access
+ *  - In-memory caches (settings, deleted-resource snapshot, action ledger)
+ *  - Database access + batched log queue
  *  - Slash command Collection
  *  - Cache-first hydration on startup
+ *  - Per-guild patchSettings mutex (no lost updates)
+ *  - Bounded discord.js cache size (RAM ceiling)
+ *  - Sweepers with try/catch isolation
  *
- * The runtime hot-path NEVER hits the DB during a raid; everything is
- * served from Maps for sub-millisecond reaction times.
+ * Trusted user ids are configured via COMMAND_ALLOWED_USER_IDS in .env; no DB whitelist.
  */
 export class GuardClient extends Client {
   constructor() {
@@ -30,32 +34,40 @@ export class GuardClient extends Client {
         GatewayIntentBits.GuildIntegrations,
       ],
       partials: [Partials.GuildMember, Partials.User],
+      // Cap discord.js caches — treat like a bot that does not need reactions/messages in memory.
+      makeCache: Options.cacheWithLimits({
+        ...Options.DefaultMakeCacheSettings,
+        MessageManager: 0,
+        ReactionManager: 0,
+        ReactionUserManager: 0,
+        PresenceManager: 0,
+        StageInstanceManager: 0,
+        ThreadManager: 50,
+        ThreadMemberManager: 0,
+        VoiceStateManager: 0,
+        GuildScheduledEventManager: 0,
+        ApplicationCommandManager: 0,
+        BaseGuildEmojiManager: 0,
+        GuildBanManager: 0,
+        GuildEmojiManager: 0,
+        GuildInviteManager: 0,
+        GuildStickerManager: 0,
+      }),
+      sweepers: {
+        ...Options.DefaultSweeperSettings,
+        threads: { interval: 3600, lifetime: 1800 },
+      },
     });
 
-    /** Logger root for the client. */
     this.log = rootLogger;
-
-    /** MariaDB pool + repos. */
     this.db = new Database();
-
-    /** Slash command Collection<commandName, command>. */
+    this.logQueue = new LogQueue(this.db, { flushMs: 1000, maxBatch: 100 });
     this.commands = new Collection();
 
-    /**
-     * Per-guild cached settings. Mutated by handlers; persisted async to DB.
-     * @type {Map<string, GuildSettings>}
-     */
+    /** @type {Map<string, GuildSettings>} */
     this.settings = new Map();
 
     /**
-     * Per-guild whitelist. Map<guildId, Map<userId, tier>>
-     * @type {Map<string, Map<string, 'owner'|'admin'|'bypass'>>}
-     */
-    this.whitelist = new Map();
-
-    /**
-     * Short-term cache of recently deleted/changed resources, used to
-     * restore (re-create) on guard interception. Auto-expires after 5 min.
      * @type {Map<string, {kind:string,data:any,expiresAt:number}>}
      */
     this.resourceCache = new Map();
@@ -67,12 +79,15 @@ export class GuardClient extends Client {
      */
     this.actionLedger = new Map();
 
-    /** Sweepers. */
+    /** Per-guild settings mutex chain — serializes concurrent `patchSettings` calls. */
+    /** @type {Map<string, Promise<unknown>>} */
+    this._settingsLocks = new Map();
+
+    /** @type {NodeJS.Timeout[]} */
     this._sweepers = [];
   }
 
   /**
-   * Get cached settings for a guild, falling back to defaults if absent.
    * @param {string} guildId
    * @returns {GuildSettings}
    */
@@ -81,7 +96,6 @@ export class GuardClient extends Client {
     if (s) return s;
     s = {
       guildId,
-      logChannelId: null,
       guardEnabled: true,
       modules: { channels: true, roles: true, webhooks: true, vanity: true, bots: true, bans: true },
       punishment: config.guard.defaultPunishment,
@@ -90,69 +104,51 @@ export class GuardClient extends Client {
       protectedName: null,
       protectedVanity: null,
       protectedIconUrl: null,
-      lockdownActive: false,
     };
     this.settings.set(guildId, s);
     return s;
   }
 
   /**
-   * Update cached settings + write through to the database.
+   * Write cache + DB. Serialized per guild via a promise chain to avoid lost updates.
+   *
    * @param {string} guildId
    * @param {Partial<GuildSettings & {modules: Partial<GuildSettings['modules']>}>} patch
    */
   async patchSettings(guildId, patch) {
+    const prev = this._settingsLocks.get(guildId) ?? Promise.resolve();
+    const next = prev.then(() => this._applySettingsPatch(guildId, patch));
+    const tail = next.catch(() => null);
+    this._settingsLocks.set(guildId, tail);
+    // When the queue drains, remove the map entry to avoid unbounded growth.
+    tail.then(() => {
+      if (this._settingsLocks.get(guildId) === tail) {
+        this._settingsLocks.delete(guildId);
+      }
+    });
+    return next;
+  }
+
+  /** @private */
+  async _applySettingsPatch(guildId, patch) {
     const cur = this.getSettings(guildId);
-    const next = {
+    const merged = {
       ...cur,
       ...patch,
       modules: { ...cur.modules, ...(patch.modules || {}) },
     };
-    this.settings.set(guildId, next);
-    await this.db.updateSettings(guildId, patch);
-    return next;
-  }
-
-  /**
-   * @param {string} guildId
-   * @param {string} userId
-   * @returns {?'owner'|'admin'|'bypass'}
-   */
-  getWhitelistTier(guildId, userId) {
-    return this.whitelist.get(guildId)?.get(userId) ?? null;
-  }
-
-  /**
-   * @param {string} guildId
-   * @param {string} userId
-   * @param {'owner'|'admin'|'bypass'} tier
-   * @param {string} addedBy
-   */
-  async addWhitelist(guildId, userId, tier, addedBy) {
-    let g = this.whitelist.get(guildId);
-    if (!g) {
-      g = new Map();
-      this.whitelist.set(guildId, g);
+    this.settings.set(guildId, merged);
+    try {
+      await this.db.updateSettings(guildId, patch);
+    } catch (err) {
+      this.log.error('patchSettings DB write failed; cache rolled back', err);
+      this.settings.set(guildId, cur);
+      throw err;
     }
-    g.set(userId, tier);
-    await this.db.upsertWhitelist(guildId, userId, tier, addedBy);
+    return merged;
   }
 
-  /**
-   * @param {string} guildId
-   * @param {string} userId
-   */
-  async removeWhitelist(guildId, userId) {
-    this.whitelist.get(guildId)?.delete(userId);
-    await this.db.deleteWhitelist(guildId, userId);
-  }
-
-  /**
-   * Stash a soon-to-be-restored resource for up to 5 minutes.
-   * @param {string} key
-   * @param {string} kind
-   * @param {any} data
-   */
+  /** @param {string} key @param {string} kind @param {any} data */
   stashResource(key, kind, data) {
     this.resourceCache.set(key, { kind, data, expiresAt: Date.now() + 5 * 60 * 1000 });
   }
@@ -166,12 +162,9 @@ export class GuardClient extends Client {
   }
 
   /**
-   * Track a destructive action for an actor. Returns the count of actions
-   * within the configured window so the caller can decide whether to escalate.
    * @param {string} guildId
    * @param {string} userId
    * @param {string} kind
-   * @returns {number}
    */
   trackAction(guildId, userId, kind) {
     const key = `${guildId}:${userId}`;
@@ -189,52 +182,41 @@ export class GuardClient extends Client {
     this.actionLedger.delete(`${guildId}:${userId}`);
   }
 
-  /** Hydrate every cache from MariaDB before connecting to the gateway. */
   async hydrate() {
-    const [settings, whitelist] = await Promise.all([
-      this.db.loadAllSettings(),
-      this.db.loadAllWhitelist(),
-    ]);
-
+    const settings = await this.db.loadAllSettings();
     for (const s of settings) this.settings.set(s.guildId, s);
-
-    for (const w of whitelist) {
-      let g = this.whitelist.get(w.guildId);
-      if (!g) {
-        g = new Map();
-        this.whitelist.set(w.guildId, g);
-      }
-      g.set(w.userId, w.tier);
-    }
-
-    this.log.info('Cache hydrated', {
-      guilds: this.settings.size,
-      whitelistEntries: whitelist.length,
-    });
+    this.log.info('Cache hydrated', { guilds: this.settings.size });
   }
 
-  /** Start periodic cleanup of expired in-memory caches. */
   startSweepers() {
-    const sweep = () => {
-      const now = Date.now();
-      for (const [k, v] of this.resourceCache) {
-        if (v.expiresAt <= now) this.resourceCache.delete(k);
-      }
-      for (const [k, list] of this.actionLedger) {
-        const fresh = list.filter((e) => now - e.ts < 60_000);
-        if (fresh.length === 0) this.actionLedger.delete(k);
-        else this.actionLedger.set(k, fresh);
+    const safeSweep = () => {
+      try {
+        const now = Date.now();
+        for (const [k, v] of this.resourceCache) {
+          if (v.expiresAt <= now) this.resourceCache.delete(k);
+        }
+        for (const [k, list] of this.actionLedger) {
+          const fresh = list.filter((e) => now - e.ts < 60_000);
+          if (fresh.length === 0) this.actionLedger.delete(k);
+          else this.actionLedger.set(k, fresh);
+        }
+        sweepAuditCache();
+        sweepSanctionTracker();
+      } catch (err) {
+        this.log.warn('Sweeper threw', err);
       }
     };
-    this._sweepers.push(setInterval(sweep, 30_000).unref());
+    const t = setInterval(safeSweep, 30_000);
+    t.unref?.();
+    this._sweepers.push(t);
   }
 
-  /** Cleanly stop the bot. */
   async shutdown() {
     for (const t of this._sweepers) clearInterval(t);
     this._sweepers = [];
-    try { this.removeAllListeners(); } catch {}
-    try { await this.destroy(); } catch {}
+    try { this.removeAllListeners(); } catch { /* noop */ }
+    try { await this.logQueue.stop(); } catch { /* noop */ }
+    try { await this.destroy(); } catch { /* noop */ }
     await this.db.disconnect();
   }
 }

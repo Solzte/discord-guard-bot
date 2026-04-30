@@ -2,54 +2,59 @@
 import { config } from '../config.js';
 
 /**
- * Whitelist tier rank. Higher number = more privileged.
- * @type {Record<'bypass'|'admin'|'owner', number>}
- */
-export const TIER_RANK = { bypass: 1, admin: 2, owner: 3 };
-
-/**
- * Determine whether a user is exempt from guard interception.
+ * Whether this user bypasses destructive-action interception.
  *
- * Always exempt:
+ * Immune:
  *   - The bot itself
- *   - The configured global OWNER_ID
- *   - The Discord guild owner
- *   - Anyone whitelisted at any tier
+ *   - .env OWNER_ID
+ *   - Discord guild owner
+ *   - Entries in COMMAND_ALLOWED_USER_IDS when that list is non-empty
  *
  * @param {import('../structures/GuardClient.js').GuardClient} client
  * @param {import('discord.js').Guild} guild
- * @param {?string} userId
- * @returns {boolean}
+ * @param {string|null|undefined} userId
  */
 export function isImmune(client, guild, userId) {
   if (!userId) return false;
-  if (userId === client.user?.id) return true;
+  if (client.user && userId === client.user.id) return true;
   if (userId === config.discord.ownerId) return true;
   if (userId === guild.ownerId) return true;
-  if (client.getWhitelistTier(guild.id, userId)) return true;
-  return false;
+  return config.discord.commandAllowedUserIds.includes(userId);
 }
 
 /**
- * Whether a user is allowed to invoke `/guard` administration commands.
- * @param {import('../structures/GuardClient.js').GuardClient} client
+ * Who may run management slash commands (e.g. /config, /snapshot).
+ *
  * @param {import('discord.js').Guild} guild
  * @param {string} userId
- * @returns {boolean}
  */
-export function canManageGuard(client, guild, userId) {
+export function canManageGuard(guild, userId) {
+  if (!userId) return false;
   if (userId === config.discord.ownerId) return true;
   if (userId === guild.ownerId) return true;
-  const tier = client.getWhitelistTier(guild.id, userId);
-  return tier === 'owner' || tier === 'admin';
+  return config.discord.commandAllowedUserIds.includes(userId);
 }
 
 /**
- * Whether the guard's bot member can act on a target member.
- * Returns false when the target is positioned higher in the role hierarchy.
+ * Slash command eligibility when COMMAND_ALLOWED_USER_IDS is non-empty.
+ * Empty list delegates visibility to Discord's own permission UX.
+ *
+ * @param {string|null|undefined} userId
  * @param {import('discord.js').Guild} guild
- * @param {?import('discord.js').GuildMember} member
- * @returns {boolean}
+ */
+export function canUseSlashCommands(userId, guild) {
+  if (!userId) return false;
+  if (config.discord.commandAllowedUserIds.length === 0) return true;
+  if (userId === config.discord.ownerId) return true;
+  if (userId === guild.ownerId) return true;
+  return config.discord.commandAllowedUserIds.includes(userId);
+}
+
+/**
+ * Whether the bot’s member may act on a target member (role hierarchy + owner protection).
+ *
+ * @param {import('discord.js').Guild} guild
+ * @param {import('discord.js').GuildMember} member
  */
 export function canAct(guild, member) {
   const me = guild.members.me;

@@ -2,9 +2,14 @@
 import { AuditLogEvent, Events } from 'discord.js';
 import { isImmune } from '../utils/Permissions.js';
 import { applySanction } from '../utils/Sanction.js';
-import { buildGuardEmbed, dispatchGuardLog, GUARD_COLORS } from '../utils/AuditLogger.js';
-import { config } from '../config.js';
+import { dispatchGuardLog } from '../utils/AuditLogger.js';
+import { findAuditEntry } from '../utils/AuditCache.js';
+import { shouldSanction } from '../utils/SanctionTracker.js';
 
+/**
+ * Detect mass-banning above `actionLimit` inside `actionWindowMs`. Normal single bans are allowed.
+ * Custom inline handler (not the factory) because gating relies on ledger counts; still uses AuditCache + SanctionTracker.
+ */
 export default {
   name: Events.GuildBanAdd,
 
@@ -17,54 +22,42 @@ export default {
     const settings = client.getSettings(guild.id);
     if (!settings.guardEnabled || !settings.modules.bans) return;
 
-    const logs = await guild.fetchAuditLogs({ type: AuditLogEvent.MemberBanAdd, limit: 1 }).catch(() => null);
-    const entry = logs?.entries.first();
-    if (!entry || Date.now() - entry.createdTimestamp > config.guard.auditWindowMs) return;
-    if (entry.target?.id !== ban.user.id) return;
+    const entry = await findAuditEntry(
+      guild,
+      AuditLogEvent.MemberBanAdd,
+      (e) => e.target?.id === ban.user.id,
+    );
+    if (!entry || !entry.executorId) return;
 
-    const executor = entry.executor;
-    if (!executor || isImmune(client, guild, executor.id)) return;
+    const executorId = entry.executorId;
+    if (isImmune(client, guild, executorId)) return;
 
-    const count = client.trackAction(guild.id, executor.id, 'ban');
+    const count = client.trackAction(guild.id, executorId, 'ban');
     if (count < settings.actionLimit) return;
 
     let unbanned = false;
     try {
-      await guild.members.unban(ban.user.id, 'Guard: revert mass-ban target').catch(() => {});
+      await guild.members.unban(ban.user.id, 'Guard: revert mass-ban target');
       unbanned = true;
-    } catch {
-      // ignore
+    } catch { /* user may stay banned */ }
+
+    let sanction = 'skipped';
+    if (shouldSanction(guild.id, executorId)) {
+      sanction = await applySanction(
+        guild, executorId, settings.punishment,
+        `Guard: ${count} bans within ${settings.actionWindowMs}ms`,
+      );
     }
+    client.clearActions(guild.id, executorId);
 
-    const sanction = await applySanction(
-      guild,
-      executor.id,
-      settings.punishment,
-      `Guard: ${count} bans within ${settings.actionWindowMs}ms`,
-    );
-    client.clearActions(guild.id, executor.id);
-
-    await dispatchGuardLog(client, guild, {
+    dispatchGuardLog(client, guild, {
       module: 'bans',
       action: 'massBan',
-      actorId: executor.id,
+      actorId: executorId,
       targetId: ban.user.id,
       reverted: unbanned,
       sanction,
       details: `count=${count} window=${settings.actionWindowMs}ms`,
-      embed: buildGuardEmbed({
-        title: 'Mass-Ban Intercepted',
-        color: GUARD_COLORS.sanction,
-        module: 'bans',
-        actor: { id: executor.id, tag: executor.tag },
-        target: { id: ban.user.id, tag: ban.user.tag },
-        reverted: unbanned,
-        sanction,
-        fields: [
-          { name: 'Action Count', value: `${count}`, inline: true },
-          { name: 'Window', value: `${settings.actionWindowMs / 1000}s`, inline: true },
-        ],
-      }),
     });
   },
 };

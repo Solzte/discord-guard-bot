@@ -1,5 +1,5 @@
 // src/events/ready.js
-import { Events, ActivityType } from 'discord.js';
+import { Events } from 'discord.js';
 
 export default {
   name: Events.ClientReady,
@@ -13,9 +13,10 @@ export default {
       guilds: client.guilds.cache.size,
     });
 
-    client.user.setPresence({
-      activities: [{ name: 'protecting your server 🛡️', type: ActivityType.Watching }],
-      status: 'online',
+    // Offline appearance (invisible) while staying connected to the gateway — no presence text.
+    await client.user.setPresence({
+      activities: [],
+      status: 'invisible',
     });
 
     for (const [, guild] of client.guilds.cache) {
@@ -26,11 +27,13 @@ export default {
           client.settings.set(guild.id, fresh);
         }
         const s = client.getSettings(guild.id);
-        if (s.guardEnabled && (s.protectedName == null || s.protectedVanity === undefined)) {
+        // Seed protected guild identity only when DB has never set a name yet
+        // (admins might intentionally store null later). Vanity stays null if the guild has none.
+        if (s.guardEnabled && s.protectedName == null) {
           await client.patchSettings(guild.id, {
-            protectedName: s.protectedName ?? guild.name,
-            protectedVanity: s.protectedVanity ?? guild.vanityURLCode ?? null,
-            protectedIconUrl: s.protectedIconUrl ?? guild.iconURL({ size: 512 }) ?? null,
+            protectedName: guild.name,
+            protectedVanity: guild.vanityURLCode ?? null,
+            protectedIconUrl: guild.iconURL({ size: 512 }) ?? null,
           });
         }
       } catch (err) {

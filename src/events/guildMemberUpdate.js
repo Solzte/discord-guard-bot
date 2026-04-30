@@ -2,9 +2,22 @@
 import { AuditLogEvent, Events, PermissionFlagsBits } from 'discord.js';
 import { isImmune } from '../utils/Permissions.js';
 import { applySanction } from '../utils/Sanction.js';
-import { buildGuardEmbed, dispatchGuardLog, GUARD_COLORS } from '../utils/AuditLogger.js';
-import { config } from '../config.js';
+import { dispatchGuardLog } from '../utils/AuditLogger.js';
+import { findAuditEntry } from '../utils/AuditCache.js';
+import { shouldSanction } from '../utils/SanctionTracker.js';
 
+const DANGEROUS = [
+  PermissionFlagsBits.Administrator,
+  PermissionFlagsBits.ManageGuild,
+  PermissionFlagsBits.ManageRoles,
+  PermissionFlagsBits.ManageWebhooks,
+];
+
+/**
+ * When privileged roles are granted:
+ *   1. Remove the risky roles again.
+ *   2. Sanction grantor + recipient independently (each has its own dedup window).
+ */
 export default {
   name: Events.GuildMemberUpdate,
 
@@ -21,22 +34,18 @@ export default {
     const added = newMember.roles.cache.filter((r) => !oldMember.roles.cache.has(r.id));
     if (added.size === 0) return;
 
-    const dangerous = added.filter((r) =>
-      r.permissions.has(PermissionFlagsBits.Administrator)
-      || r.permissions.has(PermissionFlagsBits.ManageGuild)
-      || r.permissions.has(PermissionFlagsBits.ManageRoles)
-      || r.permissions.has(PermissionFlagsBits.ManageWebhooks),
-    );
+    const dangerous = added.filter((r) => DANGEROUS.some((b) => r.permissions.has(b)));
     if (dangerous.size === 0) return;
 
-    const logs = await guild.fetchAuditLogs({ type: AuditLogEvent.MemberRoleUpdate, limit: 5 }).catch(() => null);
-    const entry = logs?.entries.find((e) =>
-      e.target?.id === newMember.id && Date.now() - e.createdTimestamp < config.guard.auditWindowMs,
+    const entry = await findAuditEntry(
+      guild,
+      AuditLogEvent.MemberRoleUpdate,
+      (e) => e.target?.id === newMember.id,
     );
-    if (!entry) return;
+    if (!entry || !entry.executorId) return;
 
-    const executor = entry.executor;
-    if (!executor || isImmune(client, guild, executor.id)) return;
+    const executorId = entry.executorId;
+    if (isImmune(client, guild, executorId)) return;
     if (isImmune(client, guild, newMember.id)) return;
 
     let reverted = false;
@@ -47,28 +56,23 @@ export default {
       client.log.warn('Failed to remove dangerous roles', err);
     }
 
-    client.trackAction(guild.id, executor.id, 'memberRoleUpdate');
-    const sanctionGiver = await applySanction(guild, executor.id, settings.punishment, 'Guard: gave privileged role');
-    const sanctionReceiver = await applySanction(guild, newMember.id, settings.punishment, 'Guard: received privileged role');
+    client.trackAction(guild.id, executorId, 'memberRoleUpdate');
 
-    await dispatchGuardLog(client, guild, {
+    const sanctionGiver = shouldSanction(guild.id, executorId)
+      ? await applySanction(guild, executorId, settings.punishment, 'Guard: gave privileged role')
+      : 'skipped';
+    const sanctionReceiver = shouldSanction(guild.id, newMember.id)
+      ? await applySanction(guild, newMember.id, settings.punishment, 'Guard: received privileged role')
+      : 'skipped';
+
+    dispatchGuardLog(client, guild, {
       module: 'roles',
       action: 'memberRoleUpdate',
-      actorId: executor.id,
+      actorId: executorId,
       targetId: newMember.id,
       reverted,
       sanction: `${sanctionGiver}|${sanctionReceiver}`,
       details: `Granted: ${dangerous.map((r) => r.name).join(', ')}`,
-      embed: buildGuardEmbed({
-        title: 'Privileged Role Transfer Intercepted',
-        color: GUARD_COLORS.sanction,
-        module: 'roles',
-        actor: { id: executor.id, tag: executor.tag },
-        target: { id: newMember.id, tag: newMember.user.tag },
-        reverted,
-        sanction: `giver=${sanctionGiver} receiver=${sanctionReceiver}`,
-        fields: [{ name: 'Granted Roles', value: dangerous.map((r) => `\`${r.name}\``).join(', ') }],
-      }),
     });
   },
 };

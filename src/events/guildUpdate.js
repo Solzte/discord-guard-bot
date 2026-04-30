@@ -2,9 +2,18 @@
 import { AuditLogEvent, Events } from 'discord.js';
 import { isImmune } from '../utils/Permissions.js';
 import { applySanction } from '../utils/Sanction.js';
-import { buildGuardEmbed, dispatchGuardLog, GUARD_COLORS } from '../utils/AuditLogger.js';
-import { config } from '../config.js';
+import { dispatchGuardLog } from '../utils/AuditLogger.js';
+import { findAuditEntry } from '../utils/AuditCache.js';
+import { shouldSanction } from '../utils/SanctionTracker.js';
 
+/**
+ * Handles guild name, vanity invite code and icon edits.
+ *
+ *   - Vanity code: ONLY the Discord guild owner may change it without enforcement.
+ *     OWNER_ID and COMMAND_ALLOWED_USER_IDS are NOT exempt from vanity rollback.
+ *   - Owner edits update `protectedVanity` so the baseline follows legitimate changes.
+ *   - Other fields respect `isImmune` as usual.
+ */
 export default {
   name: Events.GuildUpdate,
 
@@ -22,51 +31,68 @@ export default {
     const changedIcon = oldGuild.icon !== newGuild.icon;
     if (!changedName && !changedVanity && !changedIcon) return;
 
-    const logs = await newGuild.fetchAuditLogs({ type: AuditLogEvent.GuildUpdate, limit: 1 }).catch(() => null);
-    const entry = logs?.entries.first();
-    if (!entry || Date.now() - entry.createdTimestamp > config.guard.auditWindowMs) return;
+    const entry = await findAuditEntry(
+      newGuild,
+      AuditLogEvent.GuildUpdate,
+      () => true,
+      1,
+    );
+    if (!entry || !entry.executorId) return;
 
-    const executor = entry.executor;
-    if (!executor || isImmune(client, newGuild, executor.id)) return;
+    const executorId = entry.executorId;
+    const isGuildOwner = executorId === newGuild.ownerId;
 
-    const reverts = [];
-    try {
-      if (changedName && settings.protectedName && settings.protectedName !== newGuild.name) {
-        await newGuild.setName(settings.protectedName, 'Guard: revert unauthorized server name change');
-        reverts.push('name');
+    if (changedVanity && isGuildOwner) {
+      try {
+        await client.patchSettings(newGuild.id, { protectedVanity: newGuild.vanityURLCode ?? null });
+      } catch (err) {
+        client.log.warn('Failed to sync protectedVanity', err);
       }
-      if (changedVanity && settings.protectedVanity != null) {
-        await newGuild.setVanityURL(settings.protectedVanity, 'Guard: revert vanity URL change').catch(() => {});
-        reverts.push('vanity');
-      }
-      if (changedIcon && settings.protectedIconUrl) {
-        await newGuild.setIcon(settings.protectedIconUrl, 'Guard: revert icon change').catch(() => {});
-        reverts.push('icon');
-      }
-    } catch (err) {
-      client.log.warn('Guild revert failed', err);
+      if (!changedName && !changedIcon) return;
     }
 
-    client.trackAction(newGuild.id, executor.id, 'guildUpdate');
-    const sanction = await applySanction(newGuild, executor.id, settings.punishment, 'Guard: server settings tamper');
+    const vanityTamperByNonOwner = changedVanity && !isGuildOwner;
 
-    await dispatchGuardLog(client, newGuild, {
+    if (!vanityTamperByNonOwner && isImmune(client, newGuild, executorId)) return;
+
+    /** @type {string[]} */
+    const reverts = [];
+
+    if (changedName && settings.protectedName && settings.protectedName !== newGuild.name) {
+      const ok = await newGuild.setName(settings.protectedName, 'Guard: revert unauthorized server name change')
+        .then(() => true)
+        .catch(() => false);
+      if (ok) reverts.push('name');
+    }
+
+    if (vanityTamperByNonOwner && settings.protectedVanity != null) {
+      const ok = await newGuild.setVanityURL(settings.protectedVanity, 'Guard: revert vanity URL change')
+        .then(() => true)
+        .catch(() => false);
+      if (ok) reverts.push('vanity');
+    }
+
+    if (changedIcon && settings.protectedIconUrl) {
+      const ok = await newGuild.setIcon(settings.protectedIconUrl, 'Guard: revert icon change')
+        .then(() => true)
+        .catch(() => false);
+      if (ok) reverts.push('icon');
+    }
+
+    client.trackAction(newGuild.id, executorId, 'guildUpdate');
+
+    const sanction = shouldSanction(newGuild.id, executorId)
+      ? await applySanction(newGuild, executorId, settings.punishment, 'Guard: server settings tamper')
+      : 'skipped';
+
+    dispatchGuardLog(client, newGuild, {
       module: 'vanity',
       action: 'guildUpdate',
-      actorId: executor.id,
+      actorId: executorId,
       targetId: newGuild.id,
       reverted: reverts.length > 0,
       sanction,
       details: `changed=${reverts.join(',') || 'none'}`,
-      embed: buildGuardEmbed({
-        title: 'Server Settings Tamper Intercepted',
-        color: GUARD_COLORS.revert,
-        module: 'vanity',
-        actor: { id: executor.id, tag: executor.tag },
-        reverted: reverts.length > 0,
-        sanction,
-        fields: [{ name: 'Reverted', value: reverts.length ? reverts.join(', ') : 'failed' }],
-      }),
     });
   },
 };

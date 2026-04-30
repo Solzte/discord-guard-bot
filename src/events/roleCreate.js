@@ -1,65 +1,36 @@
 // src/events/roleCreate.js
 import { AuditLogEvent, Events, PermissionFlagsBits } from 'discord.js';
-import { isImmune } from '../utils/Permissions.js';
-import { applySanction } from '../utils/Sanction.js';
-import { buildGuardEmbed, dispatchGuardLog, GUARD_COLORS } from '../utils/AuditLogger.js';
-import { config } from '../config.js';
+import { createGuardHandler } from '../utils/GuardHandler.js';
 
-export default {
-  name: Events.GuildRoleCreate,
+const DANGEROUS = [
+  PermissionFlagsBits.Administrator,
+  PermissionFlagsBits.ManageGuild,
+  PermissionFlagsBits.ManageRoles,
+];
 
-  /**
-   * @param {import('../structures/GuardClient.js').GuardClient} client
-   * @param {import('discord.js').Role} role
-   */
-  async execute(client, role) {
-    const guild = role.guild;
-    const settings = client.getSettings(guild.id);
-    if (!settings.guardEnabled || !settings.modules.roles) return;
-
-    const isDangerous = role.permissions.has(PermissionFlagsBits.Administrator)
-      || role.permissions.has(PermissionFlagsBits.ManageGuild)
-      || role.permissions.has(PermissionFlagsBits.ManageRoles);
-
-    const logs = await guild.fetchAuditLogs({ type: AuditLogEvent.RoleCreate, limit: 1 }).catch(() => null);
-    const entry = logs?.entries.first();
-    if (!entry || Date.now() - entry.createdTimestamp > config.guard.auditWindowMs) return;
-    if (entry.target?.id !== role.id) return;
-
-    const executor = entry.executor;
-    if (!executor || isImmune(client, guild, executor.id)) return;
-
-    if (!isDangerous && client.trackAction(guild.id, executor.id, 'roleCreate') < settings.actionLimit) {
-      return;
-    }
-
-    let reverted = false;
-    try {
-      await role.delete(`Guard: unauthorized role create by ${executor.tag} (${executor.id})`);
-      reverted = true;
-    } catch (err) {
-      client.log.warn('Failed to delete unauthorized role', err);
-    }
-
-    const sanction = await applySanction(guild, executor.id, settings.punishment, 'Guard: unauthorized role create');
-
-    await dispatchGuardLog(client, guild, {
-      module: 'roles',
-      action: 'roleCreate',
-      actorId: executor.id,
-      targetId: role.id,
-      reverted,
-      sanction,
-      details: `${role.name} (${role.id})`,
-      embed: buildGuardEmbed({
-        title: 'Role Create Intercepted',
-        color: GUARD_COLORS.detect,
-        module: 'roles',
-        actor: { id: executor.id, tag: executor.tag },
-        target: { id: role.id, tag: role.name },
-        reverted,
-        sanction,
-      }),
-    });
+export default createGuardHandler({
+  name: 'roleCreate',
+  eventName: Events.GuildRoleCreate,
+  module: 'roles',
+  action: 'roleCreate',
+  auditType: AuditLogEvent.RoleCreate,
+  resolveGuild: (role) => role?.guild ?? null,
+  resolveTarget: (role) => role?.id ?? null,
+  thresholdGate({ client, guild, executorId, settings, args }) {
+    const [role] = args;
+    const dangerous = DANGEROUS.some((b) => role.permissions.has(b));
+    if (dangerous) return true;
+    // Non-dangerous role spam counts toward ACTION_LIMIT thresholds.
+    return client.trackAction(guild.id, executorId, 'roleCreate') >= settings.actionLimit;
   },
-};
+  async revert({ args }) {
+    const [role] = args;
+    try {
+      await role.delete('Guard: unauthorized role create');
+      return { reverted: true, details: `${role.name} (${role.id})` };
+    } catch {
+      return { reverted: false, details: `${role.name} (${role.id})` };
+    }
+  },
+  sanctionReason: 'Guard: unauthorized role create',
+});

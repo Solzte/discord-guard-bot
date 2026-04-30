@@ -2,15 +2,15 @@
 import { AuditLogEvent, Events } from 'discord.js';
 import { isImmune } from '../utils/Permissions.js';
 import { applySanction } from '../utils/Sanction.js';
-import { buildGuardEmbed, dispatchGuardLog, GUARD_COLORS } from '../utils/AuditLogger.js';
+import { dispatchGuardLog } from '../utils/AuditLogger.js';
+import { shouldSanction } from '../utils/SanctionTracker.js';
 
 /**
- * Zero-latency router. discord.js fires this the instant Discord publishes
- * the audit log entry, even before the resource-specific event arrives.
+ * Zero-latency router: fires as soon as Discord publishes an audit log entry — ideal for webhook
+ * and integration events that lack executor context on websocket-only events like `webhooksUpdate`.
  *
- * We use it to handle:
- *   - Webhook create / update / delete (no executor on `webhooksUpdate`)
- *   - Integration (bot) creates that bypass `guildMemberAdd` race
+ * Channels, roles, bans and guild/profile updates remain in their dedicated gateway handlers where
+ * AuditCache + SanctionTracker already tame REST spikes.
  */
 export default {
   name: Events.GuildAuditLogEntryCreate,
@@ -51,8 +51,8 @@ export default {
  */
 async function handleWebhook(client, guild, entry, settings) {
   let deleted = false;
-  try {
-    if (entry.targetId) {
+  if (entry.targetId) {
+    try {
       const wh = await client.fetchWebhook?.(entry.targetId).catch(() => null);
       if (wh) {
         await wh.delete('Guard: unauthorized webhook');
@@ -65,15 +65,18 @@ async function handleWebhook(client, guild, entry, settings) {
           deleted = true;
         }
       }
+    } catch (err) {
+      client.log.warn('Failed to delete unauthorized webhook', err);
     }
-  } catch (err) {
-    client.log.warn('Failed to delete unauthorized webhook', err);
   }
 
   client.trackAction(guild.id, entry.executorId, 'webhookCreate');
-  const sanction = await applySanction(guild, entry.executorId, settings.punishment, 'Guard: unauthorized webhook');
 
-  await dispatchGuardLog(client, guild, {
+  const sanction = shouldSanction(guild.id, entry.executorId)
+    ? await applySanction(guild, entry.executorId, settings.punishment, 'Guard: unauthorized webhook')
+    : 'skipped';
+
+  dispatchGuardLog(client, guild, {
     module: 'webhooks',
     action: 'webhookCreate',
     actorId: entry.executorId,
@@ -81,15 +84,6 @@ async function handleWebhook(client, guild, entry, settings) {
     reverted: deleted,
     sanction,
     details: entry.changes?.find((c) => c.key === 'name')?.new ?? null,
-    embed: buildGuardEmbed({
-      title: 'Webhook Intercepted',
-      color: GUARD_COLORS.detect,
-      module: 'webhooks',
-      actor: { id: entry.executorId, tag: '?' },
-      target: entry.targetId ? { id: entry.targetId, tag: 'webhook' } : null,
-      reverted: deleted,
-      sanction,
-    }),
   });
 }
 
@@ -100,28 +94,20 @@ async function handleWebhook(client, guild, entry, settings) {
  * @param {import('../structures/Database.js').GuildSettings} settings
  */
 async function handleIntegration(client, guild, entry, settings) {
-  const sanction = await applySanction(
-    guild,
-    entry.executorId,
-    settings.punishment,
-    'Guard: unauthorized integration/bot install',
-  );
+  // Actual bot removal happens in guildMemberAdd (member object exists there). Dedup prevents double-fire.
+  client.trackAction(guild.id, entry.executorId, 'integrationCreate');
 
-  await dispatchGuardLog(client, guild, {
+  const sanction = shouldSanction(guild.id, entry.executorId)
+    ? await applySanction(guild, entry.executorId, settings.punishment, 'Guard: unauthorized integration/bot install')
+    : 'skipped';
+
+  dispatchGuardLog(client, guild, {
     module: 'bots',
     action: 'integrationCreate',
     actorId: entry.executorId,
     targetId: entry.targetId ?? null,
     reverted: false,
     sanction,
-    details: 'Integration created by non-whitelisted user',
-    embed: buildGuardEmbed({
-      title: 'Integration Install Intercepted',
-      color: GUARD_COLORS.sanction,
-      module: 'bots',
-      actor: { id: entry.executorId, tag: '?' },
-      reverted: false,
-      sanction,
-    }),
+    details: 'Integration created by untrusted user',
   });
 }

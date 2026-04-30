@@ -2,9 +2,14 @@
 import { AuditLogEvent, Events } from 'discord.js';
 import { isImmune } from '../utils/Permissions.js';
 import { applySanction } from '../utils/Sanction.js';
-import { buildGuardEmbed, dispatchGuardLog, GUARD_COLORS } from '../utils/AuditLogger.js';
-import { config } from '../config.js';
+import { dispatchGuardLog } from '../utils/AuditLogger.js';
+import { findAuditEntry } from '../utils/AuditCache.js';
+import { shouldSanction } from '../utils/SanctionTracker.js';
 
+/**
+ * Remove unauthorized bots and sanction the installer. Shares dedup timing with the
+ * integration audit-path so IntegrationCreate plus member add yields one sanction.
+ */
 export default {
   name: Events.GuildMemberAdd,
 
@@ -18,51 +23,47 @@ export default {
     const settings = client.getSettings(guild.id);
     if (!settings.guardEnabled || !settings.modules.bots) return;
 
-    const logs = await guild.fetchAuditLogs({ type: AuditLogEvent.BotAdd, limit: 1 }).catch(() => null);
-    const entry = logs?.entries.first();
-    if (!entry || Date.now() - entry.createdTimestamp > config.guard.auditWindowMs) return;
-    if (entry.target?.id !== member.id) return;
+    const entry = await findAuditEntry(
+      guild,
+      AuditLogEvent.BotAdd,
+      (e) => e.target?.id === member.id,
+    );
+    if (!entry || !entry.executorId) return;
 
-    const executor = entry.executor;
-    if (!executor || isImmune(client, guild, executor.id)) return;
+    const executorId = entry.executorId;
+    if (isImmune(client, guild, executorId)) return;
 
-    let kicked = false;
+    let removed = false;
     try {
-      await member.kick('Guard: bot added by non-whitelisted user');
-      kicked = true;
-    } catch (err) {
+      await member.kick('Guard: bot added by untrusted user');
+      removed = true;
+    } catch {
       try {
-        await guild.members.ban(member.id, { reason: 'Guard: bot added by non-whitelisted user' });
-        kicked = true;
-      } catch (err2) {
-        client.log.warn('Failed to remove unauthorized bot', err2);
+        await guild.members.ban(member.id, { reason: 'Guard: bot added by untrusted user' });
+        removed = true;
+      } catch (err) {
+        client.log.warn('Failed to remove unauthorized bot', err);
       }
     }
 
-    const sanction = await applySanction(
-      guild,
-      executor.id,
-      settings.punishment,
-      'Guard: added unauthorized bot',
-    );
+    client.trackAction(guild.id, executorId, 'botAdd');
 
-    await dispatchGuardLog(client, guild, {
+    let sanction = 'skipped';
+    if (shouldSanction(guild.id, executorId)) {
+      sanction = await applySanction(
+        guild, executorId, settings.punishment,
+        'Guard: added bot (actor not trusted)',
+      );
+    }
+
+    dispatchGuardLog(client, guild, {
       module: 'bots',
       action: 'botAdd',
-      actorId: executor.id,
+      actorId: executorId,
       targetId: member.id,
-      reverted: kicked,
+      reverted: removed,
       sanction,
       details: `Bot: ${member.user.tag} (${member.id})`,
-      embed: buildGuardEmbed({
-        title: 'Unauthorized Bot Intercepted',
-        color: GUARD_COLORS.detect,
-        module: 'bots',
-        actor: { id: executor.id, tag: executor.tag },
-        target: { id: member.id, tag: member.user.tag },
-        reverted: kicked,
-        sanction,
-      }),
     });
   },
 };

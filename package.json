@@ -1,6 +1,6 @@
 {
   "name": "discord-guard-bot",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "description": "High-performance Discord security bot with cache-first MariaDB persistence and zero-latency raid protection.",
   "type": "module",
   "main": "src/index.js",
@@ -8,12 +8,19 @@
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "deploy": "node src/scripts/deployCommands.js",
-    "db:init": "node src/scripts/initDatabase.js"
+    "db:init": "node src/scripts/initDatabase.js",
+    "lint": "eslint src eslint.config.js",
+    "lint:fix": "eslint src eslint.config.js --fix"
   },
   "dependencies": {
     "discord.js": "^14.18.0",
     "dotenv": "^16.4.5",
     "mariadb": "^3.4.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.16.0",
+    "eslint": "^9.16.0",
+    "globals": "^15.14.0"
   },
   "engines": {
     "node": ">=20.0.0"

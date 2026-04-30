@@ -2,12 +2,19 @@
 import {
   SlashCommandBuilder,
   PermissionFlagsBits,
-  ChannelType,
-  EmbedBuilder,
   MessageFlags,
+  InteractionContextType,
 } from 'discord.js';
 import { canManageGuard } from '../utils/Permissions.js';
-import { GUARD_COLORS } from '../utils/AuditLogger.js';
+import { config } from '../config.js';
+import {
+  PALETTE,
+  GLYPH,
+  baseEmbed,
+  statusEmbed,
+  renderModules,
+  section,
+} from '../utils/Embeds.js';
 
 const MODULE_CHOICES = [
   { name: 'channels', value: 'channels' },
@@ -18,25 +25,19 @@ const MODULE_CHOICES = [
   { name: 'bans', value: 'bans' },
 ];
 
+const PUNISHMENT_CHOICES = [
+  { name: 'ban', value: 'ban' },
+  { name: 'kick', value: 'kick' },
+  { name: 'strip', value: 'strip' },
+];
+
 export default {
   data: new SlashCommandBuilder()
     .setName('config')
     .setDescription('Configure the guard for this server.')
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
-    .setDMPermission(false)
+    .setContexts(InteractionContextType.Guild)
     .addSubcommand((s) => s.setName('show').setDescription('Show current configuration.'))
-    .addSubcommand((s) =>
-      s
-        .setName('logchannel')
-        .setDescription('Set the security log channel.')
-        .addChannelOption((o) =>
-          o
-            .setName('channel')
-            .setDescription('Text channel')
-            .setRequired(true)
-            .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement),
-        ),
-    )
     .addSubcommand((s) =>
       s
         .setName('toggle')
@@ -49,11 +50,7 @@ export default {
         .setName('punishment')
         .setDescription('Set the default punishment for offenders.')
         .addStringOption((o) =>
-          o
-            .setName('mode')
-            .setDescription('Punishment')
-            .setRequired(true)
-            .addChoices({ name: 'ban', value: 'ban' }, { name: 'kick', value: 'kick' }, { name: 'strip', value: 'strip' }),
+          o.setName('mode').setDescription('Punishment').setRequired(true).addChoices(...PUNISHMENT_CHOICES),
         ),
     )
     .addSubcommand((s) =>
@@ -75,70 +72,112 @@ export default {
    * @param {import('discord.js').ChatInputCommandInteraction} interaction
    */
   async execute(client, interaction) {
-    if (!canManageGuard(client, interaction.guild, interaction.user.id)) {
-      return interaction.reply({
-        content: '❌ Bu komutu kullanma yetkiniz yok.',
-        flags: MessageFlags.Ephemeral,
+    if (!canManageGuard(interaction.guild, interaction.user.id)) {
+      const denied = statusEmbed(interaction, {
+        title: 'Access denied',
+        summary: 'You do not have permission to manage this configuration.',
+        accent: PALETTE.offline,
       });
+      return interaction.reply({ embeds: [denied], flags: MessageFlags.Ephemeral });
     }
 
     const sub = interaction.options.getSubcommand();
     const settings = client.getSettings(interaction.guild.id);
 
     if (sub === 'show') {
-      const mods = Object.entries(settings.modules)
-        .map(([k, v]) => `${v ? '✅' : '❌'} \`${k}\``)
-        .join(' · ');
-      return interaction.reply({
-        embeds: [
-          new EmbedBuilder()
-            .setColor(GUARD_COLORS.info)
-            .setTitle('🛡️ Guard Configuration')
-            .setDescription(
-              [
-                `**Master:** ${settings.guardEnabled ? '🟢 enabled' : '🔴 disabled'}`,
-                `**Lockdown:** ${settings.lockdownActive ? '🚨 ACTIVE' : 'inactive'}`,
-                `**Log channel:** ${settings.logChannelId ? `<#${settings.logChannelId}>` : '_unset_'}`,
-                `**Punishment:** \`${settings.punishment}\``,
-                `**Threshold:** \`${settings.actionLimit}\` actions / \`${settings.actionWindowMs / 1000}s\``,
-                `**Modules:** ${mods}`,
-              ].join('\n'),
-            ),
-        ],
-        flags: MessageFlags.Ephemeral,
-      });
-    }
+      const trusted = config.discord.commandAllowedUserIds;
+      const ledgerSize = [...client.actionLedger.keys()]
+        .filter((k) => k.startsWith(`${interaction.guild.id}:`))
+        .length;
 
-    if (sub === 'logchannel') {
-      const channel = interaction.options.getChannel('channel', true);
-      await client.patchSettings(interaction.guild.id, { logChannelId: channel.id });
-      return interaction.reply({ content: `✅ Security log channel: <#${channel.id}>`, flags: MessageFlags.Ephemeral });
+      const accent = settings.guardEnabled ? PALETTE.online : PALETTE.offline;
+      const masterLine = settings.guardEnabled
+        ? `${GLYPH.on}  **Operational** — every active module is intercepting events.`
+        : `${GLYPH.off}  **Standby** — every module is paused; nothing is being enforced.`;
+
+      const embed = baseEmbed(interaction, { accent, withThumbnail: true })
+        .setTitle('Server Console')
+        .setDescription(masterLine)
+        .addFields(
+          {
+            name: section('Enforcement'),
+            value: [
+              `Sanction \`${settings.punishment.toUpperCase()}\``,
+              `Threshold \`${settings.actionLimit}\` ${GLYPH.arrow} \`${settings.actionWindowMs / 1000}s\` window`,
+            ].join('\n'),
+            inline: true,
+          },
+          {
+            name: section('Telemetry'),
+            value: [
+              `Gateway \`${client.ws.ping}ms\``,
+              `Ledger \`${ledgerSize}\` actor${ledgerSize === 1 ? '' : 's'}`,
+            ].join('\n'),
+            inline: true,
+          },
+          {
+            name: section('Modules'),
+            value: '```\n' + renderModules(settings.modules) + '\n```',
+            inline: false,
+          },
+          {
+            name: section('Access'),
+            value: trusted.length
+              ? `${GLYPH.bullet} \`${trusted.length}\` operator${trusted.length === 1 ? '' : 's'} via \`COMMAND_ALLOWED_USER_IDS\`\n${GLYPH.bullet} \`OWNER_ID\` and the guild owner are always trusted`
+              : `${GLYPH.bullet} \`COMMAND_ALLOWED_USER_IDS\` is empty\n${GLYPH.bullet} Trusted operators: \`OWNER_ID\` and the guild owner only`,
+            inline: false,
+          },
+        );
+
+      return interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
     }
 
     if (sub === 'toggle') {
       const mod = interaction.options.getString('module', true);
       const enabled = interaction.options.getBoolean('enabled', true);
       await client.patchSettings(interaction.guild.id, { modules: { [mod]: enabled } });
-      return interaction.reply({ content: `✅ \`${mod}\` → ${enabled ? 'enabled' : 'disabled'}`, flags: MessageFlags.Ephemeral });
+      const embed = statusEmbed(interaction, {
+        title: enabled ? 'Module enabled' : 'Module disabled',
+        summary: `${enabled ? GLYPH.on : GLYPH.off}  \`${mod}\` is now **${enabled ? 'enabled' : 'disabled'}**.`,
+        accent: enabled ? PALETTE.online : PALETTE.offline,
+      });
+      return interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
     }
 
     if (sub === 'punishment') {
       const mode = interaction.options.getString('mode', true);
       await client.patchSettings(interaction.guild.id, { punishment: mode });
-      return interaction.reply({ content: `✅ Punishment → \`${mode}\``, flags: MessageFlags.Ephemeral });
+      const embed = statusEmbed(interaction, {
+        title: 'Sanction updated',
+        summary: `Default sanction set to \`${mode.toUpperCase()}\`.`,
+        accent: PALETTE.brand,
+      });
+      return interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
     }
 
     if (sub === 'threshold') {
       const limit = interaction.options.getInteger('limit', true);
       const window = interaction.options.getInteger('window', true);
       await client.patchSettings(interaction.guild.id, { actionLimit: limit, actionWindowMs: window * 1000 });
-      return interaction.reply({ content: `✅ Threshold → \`${limit}\` / \`${window}s\``, flags: MessageFlags.Ephemeral });
+      const embed = statusEmbed(interaction, {
+        title: 'Threshold updated',
+        summary: `Trigger after \`${limit}\` actions inside a \`${window}s\` window.`,
+        accent: PALETTE.brand,
+      });
+      return interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
     }
 
     if (sub === 'enable') {
       const on = interaction.options.getBoolean('on', true);
       await client.patchSettings(interaction.guild.id, { guardEnabled: on });
-      return interaction.reply({ content: `✅ Guard ${on ? 'enabled' : 'disabled'}`, flags: MessageFlags.Ephemeral });
+      const embed = statusEmbed(interaction, {
+        title: on ? 'Protection online' : 'Protection paused',
+        summary: on
+          ? `${GLYPH.on}  Master switch **enabled** — modules will start intercepting events again.`
+          : `${GLYPH.off}  Master switch **disabled** — every module is now standby.`,
+        accent: on ? PALETTE.online : PALETTE.offline,
+      });
+      return interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
     }
   },
 };
